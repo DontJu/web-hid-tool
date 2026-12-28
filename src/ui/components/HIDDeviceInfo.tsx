@@ -1,82 +1,147 @@
-interface HIDDeviceInfoProps {
-  device: HIDDevice | null;
-}
-
-import { Label } from "@/components/ui/label";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
+import { hexId, type ReportInfo } from "@/hid/descriptors";
+import type { Operation } from "@/hid/commands";
 import { formatHex16 } from "@/utils/HexUtils";
 
-export default function HIDDeviceInfo({ device }: HIDDeviceInfoProps) {
-  if (!device) {
-    return (
-      <div className="flex items-center justify-center h-24 text-muted-foreground text-sm">
-        No device selected
-      </div>
-    );
-  }
+export interface ReportTarget {
+  action: Operation | "input";
+  id: number;
+}
 
-  const collections = device.collections ?? [];
+function usageLabel(usage: number) {
+  return formatHex16(usage >>> 16) + " / " + formatHex16(usage & 0xffff);
+}
 
+function Fields({ report }: { report: ReportInfo }) {
+  if (!report.items.length) return <span className="muted">Unknown</span>;
   return (
-    <div className="space-y-5">
-      <h2 className="text-lg font-semibold text-foreground">Device Info</h2>
-      
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-        <div className="space-y-1.5">
-          <Label className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Product Name</Label>
-          <div className="font-mono text-sm text-foreground">{device.productName || "—"}</div>
-        </div>
-        <div className="space-y-1.5">
-          <Label className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Vendor ID</Label>
-          <div className="font-mono text-sm text-foreground">{formatHex16(device.vendorId)}</div>
-        </div>
-        <div className="space-y-1.5">
-          <Label className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Product ID</Label>
-          <div className="font-mono text-sm text-foreground">{formatHex16(device.productId)}</div>
-        </div>
-      </div>
-      
-      {collections.length > 0 && (
-        <div className="pt-2">
-          <h3 className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-3">Collections</h3>
-          <div className="rounded-xl border border-border/50 overflow-hidden">
-            <Table className="w-full table-fixed text-sm">
-              <TableHeader>
-                <TableRow className="bg-muted/50 hover:bg-muted/50">
-                  <TableHead className="w-[20%] text-xs font-medium text-muted-foreground">Usage Page</TableHead>
-                  <TableHead className="w-[20%] text-xs font-medium text-muted-foreground">Usage</TableHead>
-                  <TableHead className="w-[25%] text-xs font-medium text-muted-foreground">Type</TableHead>
-                  <TableHead className="w-[35%] text-xs font-medium text-muted-foreground">Report ID</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {collections.map((c, i) => {
-                  const inputIds =
-                    c.inputReports?.map((r) => r.reportId ?? 0) ?? [];
-                  const outputIds =
-                    c.outputReports?.map((r) => r.reportId ?? 0) ?? [];
-                  const ids = [...new Set([...inputIds, ...outputIds])];
-                  return (
-                    <TableRow key={i} className="border-border/50">
-                      <TableCell className="font-mono text-xs">{formatHex16(c.usagePage ?? 0)}</TableCell>
-                      <TableCell className="font-mono text-xs">{formatHex16(c.usage ?? 0)}</TableCell>
-                      <TableCell className="text-xs">{c.type ?? "—"}</TableCell>
-                      <TableCell className="font-mono text-xs">{ids.length ? ids.join(", ") : "—"}</TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
+    <details className="report-fields">
+      <summary>
+        {report.items.length} {report.items.length === 1 ? "item" : "items"}
+      </summary>
+      {report.items.map((item, index) => {
+        const usages =
+          item.isRange && item.usageMinimum !== undefined && item.usageMaximum !== undefined
+            ? usageLabel(item.usageMinimum) + " – " + usageLabel(item.usageMaximum)
+            : item.usages?.map(usageLabel).join(", ");
+        return (
+          <div key={index}>
+            <strong>
+              #{index + 1} · {item.reportSize ?? "?"} bits × {item.reportCount ?? "?"}
+            </strong>
+            <span>
+              {item.isConstant ? "Constant" : item.isArray ? "Array" : "Variable"}
+              {item.isAbsolute === undefined ? "" : item.isAbsolute ? " · Absolute" : " · Relative"}
+            </span>
+            {usages && <span>Usage {usages}</span>}
+            {item.logicalMinimum !== undefined && (
+              <span>
+                Range {item.logicalMinimum} – {item.logicalMaximum ?? "?"}
+              </span>
+            )}
+            {item.unitSystem && item.unitSystem !== "none" && <span>Unit {item.unitSystem}</span>}
           </div>
-        </div>
-      )}
+        );
+      })}
+    </details>
+  );
+}
+
+export default function HIDDeviceInfo({
+  device,
+  reports,
+  onSelect,
+  filter,
+}: {
+  device: HIDDevice;
+  reports: ReportInfo[];
+  filter: string;
+  onSelect: (target: ReportTarget) => void;
+}) {
+  const query = filter.trim().toLowerCase();
+  const visible = reports
+    .map((report, index) => ({ report, index }))
+    .filter(({ report: { kind, id, path } }) =>
+      [
+        kind,
+        String(id),
+        hexId(id),
+        ...path.flatMap((c) => [formatHex16(c.usagePage ?? 0), formatHex16(c.usage ?? 0)]),
+      ].some((text) => text.toLowerCase().includes(query)),
+    );
+  return (
+    <div className="device-info">
+      <table>
+        <thead>
+          <tr>
+            <th>Usage page / Usage · Type</th>
+            <th>Report</th>
+            <th>Hex ID</th>
+            <th>Dec ID</th>
+            <th>Payload</th>
+            <th>Fields</th>
+            <th>Use in editor</th>
+          </tr>
+        </thead>
+        <tbody>
+          {visible.map(({ report, index }) => {
+            const { kind, id, path, length } = report;
+            const select = (action: ReportTarget["action"]) => onSelect({ action, id });
+            return (
+              <tr key={index}>
+                <td>
+                  {path.map((c, i) => (
+                    <div key={i}>
+                      {i > 0 ? "↳ " : ""}
+                      {formatHex16(c.usagePage ?? 0)} / {formatHex16(c.usage ?? 0)} · {c.type ?? "—"}
+                    </div>
+                  ))}
+                </td>
+                <td className="kind">{kind}</td>
+                <td>{hexId(id)}</td>
+                <td>{id}</td>
+                <td>
+                  {length === null ? "Unknown" : length + " B"}
+                  {path.length > 1 ? " (subset)" : ""}
+                </td>
+                <td>
+                  <Fields report={report} />
+                </td>
+                <td>
+                  {kind === "feature" ? (
+                    <>
+                      <button className="text-action" onClick={() => select("feature-read")}>
+                        Use read
+                      </button>
+                      <button className="text-action" onClick={() => select("feature-write")}>
+                        Use write
+                      </button>
+                    </>
+                  ) : (
+                    <button className="text-action" onClick={() => select(kind)}>
+                      {kind === "input" ? "Use reply ID" : "Use output"}
+                    </button>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+          {!reports.length &&
+            device.collections.map((c, i) => (
+              <tr key={i}>
+                <td>
+                  {formatHex16(c.usagePage ?? 0)} / {formatHex16(c.usage ?? 0)} · {c.type ?? "—"}
+                </td>
+                <td colSpan={6}>No reports exposed</td>
+              </tr>
+            ))}
+        </tbody>
+      </table>
+      {reports.length > 0 && !visible.length && <p>No matching reports.</p>}
+      {!device.collections.length && <p>No report descriptors available.</p>}
+      <p className="muted">
+        Lengths exclude the ID. Nested rows are part of their parent. Selecting a report fills the editor
+        without sending.
+      </p>
     </div>
   );
 }

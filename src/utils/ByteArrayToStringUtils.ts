@@ -1,125 +1,92 @@
-/** Normalize various inputs to Uint8Array; DataView uses getUint8 per-byte copy to avoid misreads or shared buffer issues */
-function toUint8Array(data: Uint8Array | number[] | DataView): Uint8Array {
-  if (data instanceof DataView) {
-    const out = new Uint8Array(data.byteLength);
-    for (let i = 0; i < data.byteLength; i++) {
-      out[i] = data.getUint8(i);
-    }
-    return out;
-  }
-  if (Array.isArray(data)) {
-    return new Uint8Array(data);
-  }
-  return data;
+export type Format = "hex" | "dec";
+
+// Fold full-width keyboard input only. NFKC would also turn e.g. ² into a valid byte.
+export function normalizeInput(input: string): string {
+  return input.replace(/[！-～]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
 }
 
-export function toHexString(
-  data: Uint8Array | number[] | DataView,
-  separator: string = ", ",
-): string {
-  const dataArray = toUint8Array(data);
-  return Array.from(
-    dataArray,
-    (b) => "0x" + b.toString(16).padStart(2, "0").toUpperCase(),
-  ).join(separator);
-}
-
-export function toDexString(
-  data: Uint8Array | number[] | DataView,
-  separator: string = ", ",
-): string {
-  const dataArray = toUint8Array(data);
-  return Array.from(dataArray, (item) => item.toString(10)).join(separator);
-}
-
-export function hexStringToBytes(hex: string): Uint8Array {
-  const normalized = hex.replace(/0x|[\s,]/gi, "").toLowerCase();
-  if (!/^[0-9a-f]*$/.test(normalized) || normalized.length % 2 !== 0) {
-    return new Uint8Array(0);
+function tokenize(input: string, format: Format, separator: string) {
+  let text = normalizeInput(input).trim();
+  if (!text) return [];
+  if ((text.startsWith("[") && text.endsWith("]")) || (text.startsWith("{") && text.endsWith("}"))) {
+    text = text.slice(1, -1);
   }
-  const bytes = new Uint8Array(normalized.length / 2);
-  for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(normalized.slice(i * 2, i * 2 + 2), 16);
+  if (separator && separator !== "-") text = text.replaceAll(separator, " ");
+  if (format === "hex" || separator === "-") {
+    text = text.replace(/(?<=[\da-f?])-(?=[\da-f?])/gi, " ");
   }
-  return bytes;
+  if (format === "hex") text = text.replace(/\\x/gi, " 0x");
+  const tokens = text.split(/[\s,;:|、]+/).filter(Boolean);
+  if (!tokens.length) throw new Error("Enter at least one byte.");
+  return tokens;
 }
 
-/**
- * Clamp a number to the range [0, 255]
- */
-function clampToByte(value: number): number {
-  return Math.max(0, Math.min(255, value));
-}
-
-/**
- * Parse decimal string to Uint8Array
- * Supports various separators (space, comma, etc.)
- * Each number is automatically clamped to 0-255 range
- */
-export function decimalStringToBytes(decimal: string, separator: string = " "): Uint8Array {
-  // Use default space if separator is empty
-  const effectiveSeparator = separator || " ";
-  
-  // Split by separator, filter empty strings
-  const parts = decimal
-    .split(effectiveSeparator)
-    .map(s => s.trim())
-    .filter(s => s.length > 0);
-  
-  if (parts.length === 0) {
-    return new Uint8Array(0);
-  }
-  
+export function parseInputToBytes(input: string, format: Format, separator = " "): Uint8Array {
+  const tokens = tokenize(input, format, separator);
   const bytes: number[] = [];
-  for (const part of parts) {
-    const num = parseInt(part, 10);
-    // Clamp to valid byte range 0-255
-    if (!isNaN(num)) {
-      bytes.push(clampToByte(num));
+  for (const [index, token] of tokens.entries()) {
+    const position = `Value ${index + 1}`;
+    if (format === "dec") {
+      if (!/^\d+$/.test(token) || Number(token) > 255) {
+        throw new Error(`${position} must be a whole number from 0 to 255.`);
+      }
+      bytes.push(Number(token));
+      continue;
+    }
+    const hex = token.replace(/^0x/i, "");
+    if (!/^[\da-f]+$/i.test(hex)) throw new Error(`${position} is not valid hex.`);
+    if (hex.length === 1 && token.length === 3) {
+      bytes.push(parseInt(hex, 16));
+      continue;
+    }
+    if (hex.length % 2) throw new Error(`${position} needs another hex digit.`);
+    for (let i = 0; i < hex.length; i += 2) {
+      bytes.push(parseInt(hex.slice(i, i + 2), 16));
     }
   }
-  
-  return new Uint8Array(bytes);
+  return Uint8Array.from(bytes);
 }
 
-/**
- * Convert bytes to formatted string based on format type
- */
-export function bytesToFormatString(
-  bytes: Uint8Array,
-  format: 'hex' | 'dex',
-  separator: string = " "
-): string {
-  // Use default space if separator is empty
-  const effectiveSeparator = separator || " ";
-  
-  if (format === 'hex') {
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0").toUpperCase()).join(effectiveSeparator);
-  } else {
-    return Array.from(bytes, (b) => b.toString(10)).join(effectiveSeparator);
+export function parsePattern(input: string, format: Format, separator = " "): (number | null)[] {
+  const tokens = tokenize(input, format, separator === "?" ? " " : separator);
+  const pattern: (number | null)[] = [];
+  for (const token of tokens) {
+    if (token === "??") pattern.push(null);
+    else if (format === "hex" && token.includes("?")) {
+      const hex = token.replace(/^0x/i, "");
+      if (!/^(?:[a-f\d]{2}|\?\?)+$/i.test(hex)) throw new Error("Use ?? for one complete byte.");
+      for (let i = 0; i < hex.length; i += 2) {
+        const byte = hex.slice(i, i + 2);
+        pattern.push(byte === "??" ? null : parseInt(byte, 16));
+      }
+    } else {
+      for (const byte of parseInputToBytes(token, format)) pattern.push(byte);
+    }
   }
+  return pattern;
 }
 
-/**
- * Parse input string to bytes based on format type
- */
-export function parseInputToBytes(
-  input: string,
-  format: 'hex' | 'dex',
-  separator: string = " "
-): Uint8Array {
-  if (format === 'hex') {
-    return hexStringToBytes(input);
-  } else {
-    return decimalStringToBytes(input, separator);
-  }
+export function formatPattern(pattern: (number | null)[], format: Format, separator = " ") {
+  return pattern
+    .map((byte) => (byte === null ? "??" : formatByte(byte, format)))
+    .join(separator === "?" ? " " : separator);
 }
 
-/**
- * Check if a character is valid for separator (not a digit or hex letter)
- */
-export function isValidSeparator(char: string): boolean {
-  if (char.length !== 1) return false;
-  // Cannot be 0-9 or A-F (case insensitive)
-  return !/^[0-9a-fA-F]$/.test(char);
+export function isValidSeparator(separator: string): boolean {
+  return /^[ \t\n,;:|/_#*$!~^%&=@?-]$/.test(separator);
+}
+
+export function formatByte(byte: number, format: Format) {
+  return format === "hex" ? byte.toString(16).toUpperCase().padStart(2, "0") : String(byte);
+}
+
+export function bytesToFormatString(bytes: Uint8Array, format: Format, separator = " ") {
+  return Array.from(bytes, (byte) => formatByte(byte, format)).join(separator);
+}
+
+export function parseReportId(input: string, format: Format): number {
+  const value = normalizeInput(input).trim();
+  if (format === "hex" && /^(?:0x)?[0-9a-f]{1,2}$/i.test(value)) return parseInt(value, 16);
+  if (format === "dec" && /^\d+$/.test(value) && Number(value) <= 255) return Number(value);
+  throw new Error(format === "hex" ? "Use a report ID from 00 to FF." : "Use a report ID from 0 to 255.");
 }

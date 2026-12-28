@@ -1,71 +1,62 @@
-import {
-  Combobox,
-  ComboboxContent,
-  ComboboxEmpty,
-  ComboboxInput,
-  ComboboxItem,
-  ComboboxList,
-} from "@/components/ui/combobox";
+import { Combobox } from "@base-ui/react/combobox";
+import { ChevronDown, Usb } from "lucide-react";
+import { formatHex16 } from "@/utils/HexUtils";
 import { getHIDDeviceInterfaceLabel } from "@/utils/hidDeviceLabel";
-import { useCallback, useMemo } from "react";
 
-interface HIDDeviceSelectProps {
-  allDevices: HIDDevice[];
-  selectedDevice: HIDDevice | null;
-  onSelectDevice?: (device: HIDDevice | null) => void;
+interface Props {
+  devices: HIDDevice[];
+  onSelect: (device: HIDDevice) => void;
+  disabled: boolean;
+  connected: boolean;
 }
 
-type HIDDeviceOption = {
-  id: number;
-  value: HIDDevice;
-  label: string;
-};
-export default function HIDDeviceSelect({
-  allDevices,
-  selectedDevice,
-  onSelectDevice,
-}: HIDDeviceSelectProps) {
-  const getLabel = useCallback((device: HIDDevice) => {
-    return `${device.productName} - ${getHIDDeviceInterfaceLabel(device)}`;
-  }, []);
-  const options: HIDDeviceOption[] = useMemo(
-    () =>
-      allDevices.map((device, index) => ({
-        id: index,
-        value: device,
-        label: getLabel(device),
-      })),
-    [allDevices, getLabel],
-  );
-
-  const handleChange = (option: HIDDeviceOption | null) => {
-    onSelectDevice?.(option != null ? (option.value ?? null) : null);
-  };
-
-  const nowOption: HIDDeviceOption | null = useMemo(() => {
-    if (selectedDevice == null) {
-      return null;
-    }
-    return options.find((item) => item.label === getLabel(selectedDevice)) ?? null;
-  }, [options, selectedDevice, getLabel]);
-
+export default function HIDDeviceSelect({ devices, onSelect, disabled, connected }: Props) {
+  const options = devices.map((device, index) => ({
+    label: [
+      device.productName,
+      formatHex16(device.vendorId),
+      formatHex16(device.productId),
+      getHIDDeviceInterfaceLabel(device),
+    ].join(" "),
+    device,
+    index,
+  }));
   return (
-    <Combobox
+    <Combobox.Root<(typeof options)[number]>
       items={options}
-      value={nowOption}
-      onValueChange={handleChange}
+      value={null}
+      disabled={disabled}
+      onValueChange={(option) => {
+        if (option) onSelect(option.device);
+      }}
     >
-      <ComboboxInput placeholder="Select Device" />
-      <ComboboxContent>
-        <ComboboxEmpty>No Device Has Permission</ComboboxEmpty>
-        <ComboboxList>
-          {(item) => (
-            <ComboboxItem key={item.id} value={item}>
-              {item.label}
-            </ComboboxItem>
-          )}
-        </ComboboxList>
-      </ComboboxContent>
-    </Combobox>
+      <Combobox.InputGroup className="device-filter">
+        <Usb size={17} />
+        <Combobox.Input
+          aria-label="Select device"
+          placeholder={connected ? "Switch device" : "Select device"}
+        />
+        <Combobox.Trigger aria-label="Show devices">
+          <ChevronDown size={15} />
+        </Combobox.Trigger>
+      </Combobox.InputGroup>
+      <Combobox.Portal>
+        <Combobox.Positioner align="end" sideOffset={6} className="popup-position">
+          <Combobox.Popup className="device-popup">
+            <Combobox.Empty>
+              {devices.length ? "No matching devices" : "Use Connect device to grant access."}
+            </Combobox.Empty>
+            <Combobox.List>
+              {(option: (typeof options)[number]) => (
+                <Combobox.Item key={option.index} value={option}>
+                  <strong>{option.device.productName || "HID device"}</strong>
+                  <small>{option.label.slice(option.device.productName.length)}</small>
+                </Combobox.Item>
+              )}
+            </Combobox.List>
+          </Combobox.Popup>
+        </Combobox.Positioner>
+      </Combobox.Portal>
+    </Combobox.Root>
   );
 }

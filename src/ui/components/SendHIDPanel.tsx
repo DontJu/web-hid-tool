@@ -1,774 +1,535 @@
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useImperativeHandle, useState, type Ref } from "react";
+import { createPortal } from "react-dom";
+import {
+  ArrowUpRight,
+  ChevronDown,
+  ClipboardPaste,
+  CornerDownLeft,
+  Eraser,
+  Send,
+  Square,
+} from "lucide-react";
 import {
   bytesToFormatString,
   parseInputToBytes,
-  isValidSeparator,
+  parseReportId,
+  formatByte,
+  formatPattern,
+  parsePattern,
+  type Format,
 } from "@/utils/ByteArrayToStringUtils";
-import { useState, useCallback, useRef } from "react";
-import { Checkbox } from "@/components/ui/checkbox";
-import { useShowData } from "@/state/showData";
+import { CopyBytes, Expand, FormatSwitch, Separator, Toggle, type ExpandProps } from "./Controls";
+import { operations, type Command, type Operation } from "@/hid/commands";
+import { describeCommand, hexId, type ReportInfo } from "@/hid/descriptors";
+import { useCommandRunner } from "../useCommandRunner";
+import type { ReportTarget } from "./HIDDeviceInfo";
+import { useByteFormatting } from "../useByteFormatting";
+import { usePaneBounds } from "../useSplitSize";
+import ReportPreview from "./ReportPreview";
+import CommandLibrary from "./CommandLibrary";
+import LoopSettings from "./LoopSettings";
 
-interface SendHIDPanelProps {
-  device: HIDDevice | null;
-  sendData: (
-    device: HIDDevice,
-    reportId: number,
-    data: Uint8Array,
-  ) => Promise<boolean>;
+function validate<T>(parse: () => T) {
+  try {
+    return { value: parse(), error: "" };
+  } catch (error) {
+    return { value: null, error: error instanceof Error ? error.message : "Invalid input." };
+  }
 }
 
-// Default separator
-const DEFAULT_SEPARATOR = " ";
-
-type LoopField = 'duration' | 'count' | 'interval';
+export interface EditorHandle {
+  select: (target: ReportTarget) => void;
+}
 
 export default function SendHIDPanel({
+  ref,
+  commandSlot,
+  onReveal,
+  reports,
   device,
-  sendData: doSendData,
-}: SendHIDPanelProps) {
-  const [reportId, setReportId] = useState("");
-  const [inputData, setInputData] = useState("");
-  const [inputFormat, setInputFormat] = useState<"hex" | "dex">("hex");
-  const [separator, setSeparator] = useState(DEFAULT_SEPARATOR);
-  const [separatorError, setSeparatorError] = useState(false);
-  const [sending, setSending] = useState(false);
-  const [message, setMessage] = useState<{
-    type: "ok" | "err";
-    text: string;
-  } | null>(null);
-
-  // Ref to track if we're currently converting to avoid circular updates
-  const isConvertingRef = useRef(false);
-
-  // Loop mode state
-  const [loopEnabled, setLoopEnabled] = useState(false);
-  const [loopDuration, setLoopDuration] = useState("");
-  const [loopCount, setLoopCount] = useState("");
-  const [loopInterval, setLoopInterval] = useState("");
-  const [expectedResponse, setExpectedResponse] = useState("");
-  const [loopRunning, setLoopRunning] = useState(false);
-  const [loopProgress, setLoopProgress] = useState({ current: 0, total: 0 });
-  const loopAbortRef = useRef(false);
-  const editOrderRef = useRef<LoopField[]>([]);
-  const [autoCalcTarget, setAutoCalcTarget] = useState<LoopField | null>(null);
-
-  /**
-   * Get effective separator (use default if empty)
-   */
-  const getEffectiveSeparator = useCallback((sep: string): string => {
-    return sep || DEFAULT_SEPARATOR;
-  }, []);
-
-  /**
-   * Parse report ID based on format
-   */
-  const parseReportId = useCallback((value: string, format: "hex" | "dex"): number => {
-    if (!value.trim()) return NaN;
-    
-    if (format === "hex") {
-      // Remove 0x prefix if present and parse as hex
-      const cleanHex = value.replace(/^0x/i, "");
-      return parseInt(cleanHex, 16);
-    } else {
-      return parseInt(value, 10);
-    }
-  }, []);
-
-  /**
-   * Format report ID for display
-   */
-  const formatReportId = useCallback((value: string, format: "hex" | "dex"): string => {
-    if (!value.trim()) return "";
-    
-    const num = parseReportId(value, format === "hex" ? "dex" : "hex");
-    if (isNaN(num)) return value;
-    
-    if (format === "hex") {
-      return num.toString(16).toUpperCase();
-    } else {
-      return num.toString(10);
-    }
-  }, [parseReportId]);
-
-  /**
-   * Handle report ID input change
-   */
-  const handleReportIdChange = useCallback((value: string) => {
-    if (inputFormat === "hex") {
-      // Hex mode: only allow hex characters
-      const cleanHex = value.replace(/[^0-9a-fA-F]/g, "").toUpperCase();
-      setReportId(cleanHex);
-    } else {
-      // Decimal mode: only allow digits
-      const cleanDec = value.replace(/[^0-9]/g, "");
-      setReportId(cleanDec);
-    }
-  }, [inputFormat]);
-
-  /**
-   * Convert current input data to the new format
-   */
-  const convertDataToFormat = useCallback(
-    (currentData: string, fromFormat: "hex" | "dex", toFormat: "hex" | "dex", sep: string): string => {
-      if (!currentData.trim()) return "";
-
-      const effectiveSep = getEffectiveSeparator(sep);
-      
-      // Parse current data to bytes
-      const bytes = parseInputToBytes(currentData, fromFormat, effectiveSep);
-      if (bytes.length === 0) return currentData; // Return original if parsing fails
-
-      // Convert bytes to new format
-      return bytesToFormatString(bytes, toFormat, effectiveSep);
-    },
-    [getEffectiveSeparator],
-  );
-
-  /**
-   * Handle format change - convert existing data to new format
-   */
-  const handleFormatChange = useCallback(
-    (newFormat: string) => {
-      if (newFormat !== "hex" && newFormat !== "dex") return;
-
-      isConvertingRef.current = true;
-
-      // Convert report ID to new format
-      const convertedReportId = formatReportId(reportId, newFormat as "hex" | "dex");
-      setReportId(convertedReportId);
-
-      // Convert existing data to new format
-      const convertedData = convertDataToFormat(
-        inputData,
-        inputFormat,
-        newFormat as "hex" | "dex",
-        separator,
-      );
-      setInputData(convertedData);
-      setInputFormat(newFormat as "hex" | "dex");
-
-      // Convert expected response to new format
-      const convertedExpected = convertDataToFormat(
-        expectedResponse,
-        inputFormat,
-        newFormat as "hex" | "dex",
-        separator,
-      );
-      setExpectedResponse(convertedExpected);
-
-      setTimeout(() => {
-        isConvertingRef.current = false;
-      }, 0);
-    },
-    [inputData, inputFormat, separator, reportId, expectedResponse, convertDataToFormat, formatReportId],
-  );
-
-  /**
-   * Handle input change with auto-formatting
-   */
-  const handleInputChange = useCallback(
-    (str: string) => {
-      if (isConvertingRef.current) {
-        setInputData(str);
-        return;
-      }
-
-      const effectiveSep = getEffectiveSeparator(separator);
-
-      if (inputFormat === "hex") {
-        // Hex mode: auto-add separator after every 2 characters
-        const raw = str.replace(/[^0-9a-fA-F]/g, "").toUpperCase();
-        let withSeparators = "";
-        for (let i = 0; i < raw.length; i++) {
-          if (i > 0 && i % 2 === 0) {
-            withSeparators += effectiveSep;
-          }
-          withSeparators += raw[i];
+  expanded,
+  onExpand,
+}: ExpandProps & {
+  device: HIDDevice | null;
+  ref: Ref<EditorHandle>;
+  commandSlot: HTMLDivElement | null;
+  onReveal?: () => void;
+  reports: ReportInfo[];
+}) {
+  const [format, setFormat] = useState<Format>("hex");
+  const [separator, setSeparator] = useState(" ");
+  const [reportId, setReportId] = useState("00");
+  const [draft, setDraft] = useState("");
+  const [composing, setComposing] = useState(false);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [lastValid, setLastValid] = useState<Uint8Array>(new Uint8Array());
+  const [operation, setOperation] = useState<Operation>("output");
+  const [check, setCheck] = useState(false);
+  const [responseId, setResponseId] = useState("");
+  const [timeout, setTimeoutMs] = useState("1000");
+  const runner = useCommandRunner(device, format);
+  const { sending, progress, message, setMessage } = runner;
+  const reading = operation === "feature-read";
+  const [loop, setLoop] = useState(false);
+  const [folded, setFolded] = useState(false);
+  const [timing, setTiming] = useState({ count: "10", interval: "500", duration: "5000" });
+  const [expected, setExpected] = useState("");
+  const editorBounds = usePaneBounds();
+  const id = validate(() => parseReportId(reportId, format));
+  const payload = validate(() => parseInputToBytes(draft, format, separator));
+  // Only the preview may reuse earlier bytes. Sending always checks the current draft.
+  const previewBytes = composing ? lastValid : (payload.value ?? lastValid);
+  const preview = bytesToFormatString(previewBytes, format, separator);
+  const input = useByteFormatting(draft, payload.value ? preview : null, composing, setDraft);
+  const editor = input.ref;
+  const response = validate(() => parsePattern(expected, format, separator));
+  const replyId = validate(() => (responseId.trim() ? parseReportId(responseId, format) : null));
+  const checking = loop || check;
+  const validTimeout = /^\d+$/.test(timeout) && +timeout > 0 && +timeout <= 2147483647;
+  const validTiming =
+    Object.values(timing).every((v) => /^\d+$/.test(v) && +v > 0 && Number.isSafeInteger(+v)) &&
+    +timing.interval <= 2147483647;
+  const valid =
+    !composing &&
+    !id.error &&
+    (reading || !payload.error) &&
+    (!loop || validTiming) &&
+    (!checking || (validTimeout && !response.error && (reading || !replyId.error)));
+  const ready = !!device && !sending && valid;
+  const command: Command | null =
+    valid && id.value !== null
+      ? {
+          operation,
+          reportId: id.value,
+          data: reading ? [] : Array.from(payload.value ?? []),
+          count: loop ? +timing.count : 1,
+          intervalMs: loop ? +timing.interval : 0,
+          timeoutMs: checking ? +timeout : 1000,
+          responseId: checking && !reading ? replyId.value : null,
+          expected: checking ? (response.value ?? []) : [],
         }
-        setInputData(withSeparators);
+      : null;
+  const hint =
+    device && id.value !== null
+      ? describeCommand(reports, {
+          operation,
+          reportId: id.value,
+          data: previewBytes,
+          responseId: checking ? replyId.value : null,
+          expected: checking ? (response.value ?? []) : [],
+        })
+      : null;
+  const payloadError = editing === "payload" || composing ? "" : payload.error;
+  const idError = editing === "reportId" ? "" : id.error;
+  const timingError =
+    loop && editing !== "timing" && !validTiming ? "Enter a positive count, interval and duration." : "";
+  const responseError =
+    checking && editing !== "expected" && response.error ? "Expected response · " + response.error : "";
+  const replyError = checking && !reading && editing !== "replyId" && replyId.error;
+  const timeoutError = checking && editing !== "timeout" && !validTimeout;
+  const settingsError =
+    idError ||
+    timingError ||
+    responseError ||
+    (replyError && "Reply ID · " + replyError) ||
+    (timeoutError && "Timeout must be between 1 and 2147483647 ms.");
+  const warning = editing !== "reportId" && hint?.warning;
+  const readback = runner.readback?.reportId === id.value ? runner.readback : null;
+  const raw = readback && bytesToFormatString(readback.bytes, format, separator);
+  const sendLabel = loop
+    ? "Start loop"
+    : reading
+      ? "Read feature"
+      : operation === "feature-write"
+        ? "Write feature"
+        : "Send";
+
+  useImperativeHandle(ref, () => ({
+    select({ action, id }) {
+      if (sending) return;
+      if (action === "input") {
+        setFolded(false);
+        if (reading) setOperation("output");
+        setCheck(true);
+        setResponseId(formatByte(id, format));
       } else {
-        // Decimal mode: allow manual input of separator
-        // Only filter out invalid characters (non-digit, non-separator)
-        const escapedSep = effectiveSep.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const regex = new RegExp(`[^0-9${escapedSep}]`, "g");
-        const cleaned = str.replace(regex, "");
-        
-        // Parse numbers and clamp them to 0-255
-        const parts = cleaned.split(effectiveSep);
-        const clampedParts = parts.map(part => {
-          if (!part.trim()) return part; // Keep empty parts (for manual separator typing)
-          const num = parseInt(part, 10);
-          if (isNaN(num)) return part;
-          // Clamp to 0-255
-          if (num < 0) return "0";
-          if (num > 255) return "255";
-          return part;
-        });
-        
-        setInputData(clampedParts.join(effectiveSep));
+        setOperation(action);
+        setReportId(formatByte(id, format));
       }
+      setMessage("");
     },
-    [inputFormat, separator, getEffectiveSeparator],
-  );
+  }));
 
-  /**
-   * Handle separator change - validate and reformat existing data
-   */
-  const handleSeparatorChange = useCallback(
-    (newSeparator: string) => {
-      // Allow empty string (will use default)
-      const char = newSeparator;
-      
-      // Validate: cannot be 0-9 or A-F
-      if (char && !isValidSeparator(char)) {
-        setSeparatorError(true);
-        return;
-      }
-      
-      setSeparatorError(false);
-      
-      if (char === separator) return;
+  function editDraft(value: string) {
+    if (!composing && payload.value) setLastValid(payload.value);
+    setDraft(value);
+    setMessage("");
+  }
 
-      isConvertingRef.current = true;
-
-      const oldEffectiveSep = getEffectiveSeparator(separator);
-      const newEffectiveSep = getEffectiveSeparator(char);
-
-      // Parse current data to bytes using old separator
-      const bytes = parseInputToBytes(inputData, inputFormat, oldEffectiveSep);
-
-      // Reformat with new separator
-      if (bytes.length > 0) {
-        const reformatted = bytesToFormatString(bytes, inputFormat, newEffectiveSep);
-        setInputData(reformatted);
-      }
-
-      // Reformat expected response with new separator
-      const expBytes = parseInputToBytes(expectedResponse, inputFormat, oldEffectiveSep);
-      if (expBytes.length > 0) {
-        setExpectedResponse(bytesToFormatString(expBytes, inputFormat, newEffectiveSep));
-      }
-
-      setSeparator(char);
-
-      setTimeout(() => {
-        isConvertingRef.current = false;
-      }, 0);
-    },
-    [inputData, inputFormat, separator, expectedResponse, getEffectiveSeparator],
-  );
-
-  const handleExpectedResponseChange = useCallback(
-    (str: string) => {
-      const effectiveSep = getEffectiveSeparator(separator);
-      if (inputFormat === "hex") {
-        const raw = str.replace(/[^0-9a-fA-F]/g, "").toUpperCase();
-        let formatted = "";
-        for (let i = 0; i < raw.length; i++) {
-          if (i > 0 && i % 2 === 0) formatted += effectiveSep;
-          formatted += raw[i];
-        }
-        setExpectedResponse(formatted);
-      } else {
-        const escapedSep = effectiveSep.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const cleaned = str.replace(new RegExp(`[^0-9${escapedSep}]`, "g"), "");
-        const parts = cleaned.split(effectiveSep);
-        const clampedParts = parts.map(part => {
-          if (!part.trim()) return part;
-          const num = parseInt(part, 10);
-          if (isNaN(num)) return part;
-          if (num < 0) return "0";
-          if (num > 255) return "255";
-          return part;
-        });
-        setExpectedResponse(clampedParts.join(effectiveSep));
-      }
-    },
-    [inputFormat, separator, getEffectiveSeparator],
-  );
-
-  const handleLoopFieldChange = useCallback((field: LoopField, value: string) => {
-    const numStr = value.replace(/[^0-9]/g, '');
-
-    const setters: Record<LoopField, (v: string) => void> = {
-      duration: setLoopDuration,
-      count: setLoopCount,
-      interval: setLoopInterval,
-    };
-    setters[field](numStr);
-
-    const order = editOrderRef.current.filter(f => f !== field);
-    order.push(field);
-    if (order.length > 2) order.shift();
-    editOrderRef.current = [...order];
-
-    const allFields: LoopField[] = ['duration', 'count', 'interval'];
-    const target = allFields.find(f => !order.includes(f)) || null;
-    setAutoCalcTarget(target);
-
-    if (order.length === 2 && target) {
-      const getVal = (f: LoopField): number => {
-        if (f === field) return parseInt(numStr) || 0;
-        if (f === 'duration') return parseInt(loopDuration) || 0;
-        if (f === 'count') return parseInt(loopCount) || 0;
-        if (f === 'interval') return parseInt(loopInterval) || 0;
-        return 0;
-      };
-
-      const d = getVal('duration');
-      const c = getVal('count');
-      const iv = getVal('interval');
-
-      if (target === 'duration' && c > 0 && iv > 0) {
-        setLoopDuration(String(c * iv));
-      } else if (target === 'count' && d > 0 && iv > 0) {
-        setLoopCount(String(Math.ceil(d / iv)));
-      } else if (target === 'interval' && d > 0 && c > 0) {
-        setLoopInterval(String(Math.round(d / c)));
-      }
-    }
-  }, [loopDuration, loopCount, loopInterval]);
-
-  const waitForResponse = useCallback((prevLength: number, timeoutMs: number): Promise<DataView | null> => {
-    return new Promise((resolve) => {
-      let done = false;
-      const finish = (result: DataView | null) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        clearInterval(abortChecker);
-        unsub();
-        resolve(result);
-      };
-
-      const timer = setTimeout(() => finish(null), timeoutMs);
-      const abortChecker = setInterval(() => {
-        if (loopAbortRef.current) finish(null);
-      }, 50);
-      const unsub = useShowData.subscribe((state) => {
-        if (state.dataArray.length > prevLength) {
-          finish(state.dataArray[state.dataArray.length - 1]);
-        }
-      });
-
-      const current = useShowData.getState().dataArray;
-      if (current.length > prevLength) {
-        finish(current[current.length - 1]);
-      }
+  function loadCommand(saved: Command) {
+    onReveal?.();
+    setFolded(false);
+    const repeat = saved.intervalMs > 0;
+    const interval = repeat ? saved.intervalMs : 500;
+    setOperation(saved.operation);
+    setReportId(formatByte(saved.reportId, format));
+    setDraft(bytesToFormatString(Uint8Array.from(saved.data), format, separator));
+    setLoop(repeat);
+    setTiming({
+      count: String(saved.count),
+      interval: String(interval),
+      duration: String(interval * saved.count),
     });
-  }, []);
+    setCheck(
+      !repeat && (saved.responseId !== null || saved.expected.length > 0 || saved.timeoutMs !== 1000),
+    );
+    setResponseId(saved.responseId === null ? "" : formatByte(saved.responseId, format));
+    setExpected(formatPattern(saved.expected, format, separator));
+    setTimeoutMs(String(saved.timeoutMs));
+    setMessage("");
+  }
 
-  const compareBytes = useCallback((dataView: DataView, expected: Uint8Array): boolean => {
-    if (dataView.byteLength !== expected.length) return false;
-    for (let i = 0; i < expected.length; i++) {
-      if (dataView.getUint8(i) !== expected[i]) return false;
-    }
-    return true;
-  }, []);
-
-  const handleStopLoop = useCallback(() => {
-    loopAbortRef.current = true;
-  }, []);
-
-  const handleLoopSend = async () => {
-    if (!device) {
-      setMessage({ type: "err", text: "Connect to device first" });
+  function changeFormat(next: Format) {
+    if (next === format) return;
+    if (
+      id.value === null ||
+      (!reading && !payload.value) ||
+      (checking && (!response.value || (!reading && replyId.error)))
+    ) {
       return;
     }
+    const nextSeparator = next === "dec" && !separator ? " " : separator;
+    setSeparator(nextSeparator);
+    setReportId(bytesToFormatString(Uint8Array.of(id.value), next));
+    if (payload.value) setDraft(bytesToFormatString(payload.value, next, nextSeparator));
+    if (replyId.value !== null) setResponseId(formatByte(replyId.value, next));
+    if (response.value) setExpected(formatPattern(response.value, next, nextSeparator));
+    setFormat(next);
+    setMessage("");
+  }
 
-    const rid = parseReportId(reportId, inputFormat);
-    if (isNaN(rid) || rid < 0 || rid > 255) {
-      setMessage({ type: "err", text: "Report ID must be between 0 and 255" });
-      return;
-    }
+  function changeSeparator(next: string) {
+    if (payload.value) setDraft(bytesToFormatString(payload.value, format, next));
+    if (response.value) setExpected(formatPattern(response.value, format, next));
+    setSeparator(next);
+  }
 
-    const effectiveSep = getEffectiveSeparator(separator);
-    const data = parseInputToBytes(inputData, inputFormat, effectiveSep);
-    if (data.length === 0 && inputData.trim() !== "") {
-      setMessage({
-        type: "err",
-        text: `Invalid ${inputFormat === "hex" ? "hex" : "decimal"} data`,
-      });
-      return;
-    }
-
-    const totalCount = parseInt(loopCount) || 0;
-    const intervalMs = parseInt(loopInterval) || 0;
-
-    if (totalCount <= 0) {
-      setMessage({ type: "err", text: "Loop count must be greater than 0" });
-      return;
-    }
-    if (intervalMs <= 0) {
-      setMessage({ type: "err", text: "Interval must be greater than 0" });
-      return;
-    }
-
-    let expectedBytes: Uint8Array | null = null;
-    if (expectedResponse.trim()) {
-      expectedBytes = parseInputToBytes(expectedResponse, inputFormat, effectiveSep);
-      if (expectedBytes.length === 0) {
-        setMessage({ type: "err", text: "Invalid expected response data" });
-        return;
-      }
-    }
-
-    setLoopRunning(true);
-    setSending(true);
-    setLoopProgress({ current: 0, total: totalCount });
-    loopAbortRef.current = false;
-    setMessage(null);
-
-    let stoppedEarly = false;
-
-    for (let i = 0; i < totalCount; i++) {
-      if (loopAbortRef.current) {
-        setMessage({ type: "err", text: `Loop stopped at ${i}/${totalCount}` });
-        stoppedEarly = true;
-        break;
-      }
-
-      setLoopProgress({ current: i + 1, total: totalCount });
-      const cycleStart = Date.now();
-      const prevDataLen = useShowData.getState().dataArray.length;
-
-      const ok = await doSendData(device, rid, data);
-      if (!ok) {
-        setMessage({ type: "err", text: `Send failed at iteration ${i + 1}` });
-        stoppedEarly = true;
-        break;
-      }
-
-      if (expectedBytes) {
-        const responseData = await waitForResponse(prevDataLen, intervalMs);
-        if (loopAbortRef.current) {
-          setMessage({ type: "err", text: `Loop stopped at ${i + 1}/${totalCount}` });
-          stoppedEarly = true;
-          break;
-        }
-        if (!responseData) {
-          setMessage({ type: "err", text: `No response at iteration ${i + 1}` });
-          stoppedEarly = true;
-          break;
-        }
-        if (!compareBytes(responseData, expectedBytes)) {
-          const actual = new Uint8Array(responseData.buffer, responseData.byteOffset, responseData.byteLength);
-          const actualStr = bytesToFormatString(actual, inputFormat, effectiveSep);
-          setMessage({
-            type: "err",
-            text: `Response mismatch at #${i + 1}: got [${actualStr}]`,
-          });
-          stoppedEarly = true;
-          break;
-        }
-      }
-
-      if (i < totalCount - 1) {
-        const elapsed = Date.now() - cycleStart;
-        const remaining = intervalMs - elapsed;
-        if (remaining > 0) {
-          await new Promise<void>((resolve) => {
-            let settled = false;
-            const settle = () => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(sleepTimer);
-              clearInterval(abortCheck);
-              resolve();
-            };
-            const sleepTimer = setTimeout(settle, remaining);
-            const abortCheck = setInterval(() => {
-              if (loopAbortRef.current) settle();
-            }, 50);
-          });
-        }
-      }
-    }
-
-    if (!stoppedEarly) {
-      setMessage({ type: "ok", text: `Loop completed: ${totalCount} iterations` });
-    }
-
-    setLoopRunning(false);
-    setSending(false);
-  };
-
-  const handleSend = async () => {
-    if (!device) {
-      setMessage({ type: "err", text: "Connect to device first" });
-      return;
-    }
-    
-    const rid = parseReportId(reportId, inputFormat);
-    if (isNaN(rid) || rid < 0 || rid > 255) {
-      setMessage({ type: "err", text: "Report ID must be between 0 and 255" });
-      return;
-    }
-
-    const effectiveSep = getEffectiveSeparator(separator);
-    const data = parseInputToBytes(inputData, inputFormat, effectiveSep);
-    if (data.length === 0 && inputData.trim() !== "") {
-      setMessage({
-        type: "err",
-        text: `Invalid ${inputFormat === "hex" ? "hex" : "decimal"} data`,
-      });
-      return;
-    }
-
-    setSending(true);
-    setMessage(null);
+  async function paste() {
+    const field = editor.current;
+    if (!field) return;
+    const start = field.selectionStart;
+    const end = field.selectionEnd;
     try {
-      const ok = await doSendData(device, rid, data);
-      setMessage(
-        ok ? { type: "ok", text: "Sent successfully" } : { type: "err", text: "Send Error" },
-      );
+      const text = await navigator.clipboard.readText();
+      field.focus();
+      field.setRangeText(text, start, end, "end");
+      editDraft(field.value);
     } catch {
-      setMessage({ type: "err", text: "Send Error" });
-    } finally {
-      setSending(false);
+      field.focus();
+      setMessage("Clipboard access unavailable. Paste with Ctrl or ⌘ + V.");
     }
-  };
+  }
 
-  const effectiveSep = getEffectiveSeparator(separator);
+  async function send() {
+    if (!ready || !command) return;
+    await runner.execute([{ name: "Manual", command }], false, loop);
+  }
 
   return (
-    <div className="space-y-5">
-      {/* Header with Report ID */}
-      <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-        <h2 className="text-lg font-semibold text-foreground">Send HID Data</h2>
-        <div className="flex items-center gap-3">
-          <Label className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            Report ID
-          </Label>
-          <Input
-            value={reportId}
-            onChange={(e) => handleReportIdChange(e.target.value)}
-            placeholder={inputFormat === "hex" ? "1A" : "26"}
-            className="w-24 rounded-lg font-mono text-sm"
-          />
-        </div>
-      </div>
-
-      {/* Data Input */}
-      <div className="space-y-2">
-        <Label className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-          {inputFormat === "hex" ? "Hex Data" : "Decimal Data"}
-        </Label>
-        <textarea
-          value={inputData}
-          onChange={(e) => handleInputChange(e.target.value)}
-          placeholder={
-            inputFormat === "hex"
-              ? `01${effectiveSep}02${effectiveSep}FF (auto${effectiveSep}added)`
-              : `1${effectiveSep}2${effectiveSep}255 (auto${effectiveSep}clamped${effectiveSep}0-255)`
-          }
-          rows={4}
-          className="w-full resize-y rounded-xl border border-border/50 bg-background px-4 py-3 font-mono text-sm transition-all focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
-        />
-        <p className="text-xs text-muted-foreground">
-          {inputFormat === "hex"
-            ? "Hexadecimal: 00 - FF (auto-formatted with separator)"
-            : "Decimal: values automatically clamped to 0-255 range"}
-        </p>
-      </div>
-
-      {/* Loop Settings */}
-      <div className="space-y-4">
-        <div className="flex items-center gap-2">
-          <Checkbox
-            id="loop-enabled"
-            checked={loopEnabled}
-            onCheckedChange={(checked) => setLoopEnabled(checked === true)}
-            disabled={loopRunning}
-          />
-          <Label htmlFor="loop-enabled" className="text-sm font-medium cursor-pointer">
-            Loop Send
-          </Label>
-          {loopRunning && (
-            <span className="text-xs text-muted-foreground ml-2">
-              {loopProgress.current} / {loopProgress.total}
-            </span>
+    <section
+      id="send-panel"
+      className="panel sender"
+      aria-label="Send report"
+      onFocusCapture={(event) => setEditing(event.target.getAttribute("name"))}
+      onBlurCapture={() => setEditing(null)}
+    >
+      <div className="panel-head">
+        {commandSlot &&
+          onReveal &&
+          sending &&
+          createPortal(
+            <button
+              aria-label="Stop"
+              className="btn active-stop"
+              title="Stop current run"
+              onClick={runner.stop}
+            >
+              <Square />
+              Stop
+            </button>,
+            commandSlot,
           )}
-        </div>
-
-        {loopEnabled && (
-          <div className="space-y-4 rounded-xl border border-border/50 bg-muted/20 p-4">
-            <div className="grid grid-cols-3 gap-4">
-              <div className="space-y-1">
-                <div className="flex items-center gap-1">
-                  <Label className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                    Duration (ms)
-                  </Label>
-                  {autoCalcTarget === 'duration' && (
-                    <span className="text-[10px] text-primary font-medium bg-primary/10 px-1.5 rounded">auto</span>
-                  )}
-                </div>
-                <Input
-                  value={loopDuration}
-                  onChange={(e) => handleLoopFieldChange('duration', e.target.value)}
-                  placeholder="5000"
-                  className="font-mono text-sm"
-                  disabled={loopRunning}
-                />
-              </div>
-              <div className="space-y-1">
-                <div className="flex items-center gap-1">
-                  <Label className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                    Count
-                  </Label>
-                  {autoCalcTarget === 'count' && (
-                    <span className="text-[10px] text-primary font-medium bg-primary/10 px-1.5 rounded">auto</span>
-                  )}
-                </div>
-                <Input
-                  value={loopCount}
-                  onChange={(e) => handleLoopFieldChange('count', e.target.value)}
-                  placeholder="10"
-                  className="font-mono text-sm"
-                  disabled={loopRunning}
-                />
-              </div>
-              <div className="space-y-1">
-                <div className="flex items-center gap-1">
-                  <Label className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                    Interval (ms)
-                  </Label>
-                  {autoCalcTarget === 'interval' && (
-                    <span className="text-[10px] text-primary font-medium bg-primary/10 px-1.5 rounded">auto</span>
-                  )}
-                </div>
-                <Input
-                  value={loopInterval}
-                  onChange={(e) => handleLoopFieldChange('interval', e.target.value)}
-                  placeholder="500"
-                  className="font-mono text-sm"
-                  disabled={loopRunning}
-                />
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <Label className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                Expected Response (optional, stop if mismatch)
-              </Label>
-              <Input
-                value={expectedResponse}
-                onChange={(e) => handleExpectedResponseChange(e.target.value)}
-                placeholder={
-                  inputFormat === "hex"
-                    ? `01${effectiveSep}02${effectiveSep}FF`
-                    : `1${effectiveSep}2${effectiveSep}255`
-                }
-                className="font-mono text-sm"
-                disabled={loopRunning}
-              />
-            </div>
-
-            {loopRunning && (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs text-muted-foreground">
-                  <span>Progress</span>
-                  <span>{loopProgress.current} / {loopProgress.total}</span>
-                </div>
-                <div className="h-2 rounded-full bg-muted overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-primary transition-all duration-300"
-                    style={{ width: `${loopProgress.total > 0 ? (loopProgress.current / loopProgress.total) * 100 : 0}%` }}
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Footer with Format, Separator and Send Button */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-4">
-          {/* Format Selection */}
-          <div className="flex items-center gap-2">
-            <Label className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-              Format
-            </Label>
-            <Tabs value={inputFormat} onValueChange={handleFormatChange}>
-              <TabsList className="h-8 rounded-full bg-muted/50">
-                <TabsTrigger value="hex" className="rounded-full px-4 text-xs">
-                  Hex
-                </TabsTrigger>
-                <TabsTrigger value="dex" className="rounded-full px-4 text-xs">
-                  Dec
-                </TabsTrigger>
-              </TabsList>
-            </Tabs>
-          </div>
-
-          {/* Separator Input */}
-          <div className="flex items-center gap-2">
-            <Label className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-              Separator
-            </Label>
-            <Input
-              className={`h-8 w-16 rounded-lg text-center text-sm font-mono ${
-                separatorError ? "border-destructive focus:border-destructive" : ""
-              }`}
+        <h2>
+          <ArrowUpRight size={20} />
+          <span className="operation-picker">
+            <select
+              aria-label="Report operation"
+              value={operation}
+              disabled={sending}
+              onChange={(e) => {
+                setOperation(e.target.value as Operation);
+                setMessage("");
+              }}
+            >
+              {Object.entries(operations).map(([key, title]) => (
+                <option key={key} value={key}>
+                  {title}
+                </option>
+              ))}
+            </select>
+            <ChevronDown size={14} />
+          </span>
+        </h2>
+        <div className="settings">
+          <label className="field">
+            <span>
+              <span className="full-label">Report </span>ID
+            </span>
+            <input
+              name="reportId"
+              aria-label="Report ID"
+              aria-invalid={!!idError}
+              aria-describedby={idError ? "send-status" : undefined}
+              value={reportId}
+              disabled={sending}
+              onFocus={(e) => e.target.select()}
+              spellCheck={false}
+              autoComplete="off"
+              inputMode={format === "dec" ? "numeric" : "text"}
+              onChange={(e) => {
+                setReportId(e.target.value);
+                setMessage("");
+              }}
+            />
+          </label>
+          <div className="field">
+            <span className="separator-caption">Separator</span>
+            <Separator
+              scope="Send"
+              format={format}
               value={separator}
-              placeholder="space"
-              onChange={(e) => handleSeparatorChange(e.target.value)}
+              onChange={changeSeparator}
+              disabled={sending}
             />
           </div>
         </div>
-
-        {/* Send Button and Message */}
-        <div className="flex items-center gap-4">
-          {message && (
-            <span
-              className={`text-sm font-medium ${
-                message.type === "ok"
-                  ? "text-green-600 dark:text-green-400"
-                  : "text-destructive"
-              }`}
-            >
-              {message.text}
+        <FormatSwitch label="Send format" value={format} onChange={changeFormat} disabled={sending} />
+        <CommandLibrary
+          slot={commandSlot}
+          command={command}
+          device={device}
+          reports={reports}
+          onLoad={loadCommand}
+          runner={runner}
+        />
+        <Expand expanded={expanded} onExpand={onExpand} name="send report" />
+      </div>
+      {reading ? (
+        <div className="panel-body readback">
+          <div className="editor-label">
+            <strong>Raw feature response</strong>
+            <CopyBytes label="Copy feature data" value={raw ?? undefined} />
+          </div>
+          <p>The first byte may be the report ID. All returned bytes are preserved.</p>
+          <code aria-label="Raw feature data">{readback ? raw || "Empty report" : "No result yet"}</code>
+          {readback && (
+            <span className="muted">
+              {hexId(readback.reportId)} · {readback.bytes.length} bytes returned
             </span>
           )}
-          {loopEnabled ? (
-            loopRunning ? (
-              <Button
-                onClick={handleStopLoop}
-                variant="destructive"
-                className="rounded-full px-6"
-              >
-                Stop
-              </Button>
-            ) : (
-              <Button
-                onClick={handleLoopSend}
-                disabled={!device || sending}
-                className="rounded-full px-6"
-              >
-                Start Loop
-              </Button>
-            )
-          ) : (
-            <Button
-              onClick={handleSend}
-              disabled={!device || sending}
-              className="rounded-full px-6"
-            >
-              {sending ? "Sending..." : "Send"}
-            </Button>
-          )}
         </div>
-      </div>
-      
-      {separatorError && (
-        <p className="text-xs text-destructive">
-          Separator cannot be 0-9 or A-F
-        </p>
+      ) : (
+        <div className="panel-body">
+          <div className="editor-label">
+            <div>
+              <label htmlFor="payload">Input</label>
+              {hint?.length != null && <span className="expected-size"> · {hint.length} B expected</span>}
+            </div>
+            <div className="actions">
+              <button
+                className="format-action"
+                disabled={!payload.value?.length || composing || sending}
+                onClick={() => {
+                  if (preview) setDraft(preview);
+                  editor.current?.focus();
+                }}
+              >
+                Format
+              </button>
+              <button
+                className="text-action"
+                onClick={() => void paste()}
+                disabled={sending}
+                onMouseDown={(e) => e.preventDefault()}
+              >
+                <ClipboardPaste />
+                Paste
+              </button>
+              <button
+                className="icon-button"
+                title="Clear data"
+                aria-label="Clear data"
+                disabled={sending || !draft}
+                onClick={() => {
+                  setDraft("");
+                  setMessage("");
+                  editor.current?.focus();
+                }}
+              >
+                <Eraser />
+              </button>
+            </div>
+          </div>
+          <div ref={editorBounds.ref} className="editor-split">
+            <div className="editor" data-invalid={!!payloadError}>
+              <textarea
+                id="payload"
+                name="payload"
+                {...input}
+                rows={4}
+                value={draft}
+                readOnly={sending}
+                aria-invalid={!!payloadError}
+                aria-describedby={payloadError ? "payload-error" : undefined}
+                spellCheck={false}
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                placeholder={format === "hex" ? "01 02 0A FF" : "1 2 10 255"}
+                onCompositionStart={() => {
+                  if (payload.value) setLastValid(payload.value);
+                  setComposing(true);
+                }}
+                onCompositionEnd={() => setComposing(false)}
+                onChange={(e) => editDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (
+                    e.key === "Enter" &&
+                    (e.ctrlKey || e.metaKey) &&
+                    !e.nativeEvent.isComposing &&
+                    !e.repeat
+                  ) {
+                    e.preventDefault();
+                    void send();
+                  }
+                }}
+              />
+            </div>
+            <ReportPreview
+              value={preview}
+              valid={!!payload.value && !composing}
+              count={previewBytes.length}
+              error={payloadError}
+              available={editorBounds.height}
+            />
+          </div>
+        </div>
       )}
-    </div>
+      {checking && !folded && (
+        <LoopSettings
+          loop={loop}
+          reading={reading}
+          responseId={responseId}
+          onResponseId={(value) => {
+            setResponseId(value);
+            setMessage("");
+          }}
+          timeout={timeout}
+          onTimeout={(value) => {
+            setTimeoutMs(value);
+            setMessage("");
+          }}
+          idInvalid={!!replyError}
+          timeoutInvalid={timeoutError}
+          timing={timing}
+          onChange={(value) => {
+            setTiming(value);
+            setMessage("");
+          }}
+          expected={expected}
+          formatted={response.value && formatPattern(response.value, format, separator)}
+          onExpected={(value) => {
+            setExpected(value);
+            setMessage("");
+          }}
+          format={format}
+          disabled={sending}
+          invalid={!!responseError}
+        />
+      )}
+      <div className="panel-foot">
+        <Toggle
+          label="Loop"
+          checked={loop}
+          disabled={sending}
+          onChange={(value) => {
+            setLoop(value);
+            setFolded(false);
+            setMessage("");
+          }}
+        />
+        {!loop && (
+          <Toggle
+            label="Check"
+            checked={check}
+            disabled={sending}
+            onChange={(v) => {
+              setCheck(v);
+              setFolded(false);
+              setMessage("");
+            }}
+          />
+        )}
+        {checking && (
+          <button
+            className="icon-button fold-settings"
+            aria-label={folded ? "Expand settings" : "Collapse settings"}
+            title={folded ? "Show active settings" : "Hide settings without disabling them"}
+            aria-expanded={!folded}
+            onClick={() => setFolded(!folded)}
+          >
+            <ChevronDown />
+          </button>
+        )}
+        <div
+          id="send-status"
+          role="status"
+          data-invalid={!!settingsError}
+          data-warning={!!warning && !message}
+          title={settingsError || message || warning || undefined}
+        >
+          {settingsError ||
+            message ||
+            progress ||
+            warning ||
+            (checking &&
+              folded &&
+              (loop ? timing.count + " × " + timing.interval + " ms" : "Check · " + timeout + " ms"))}
+        </div>
+        {sending ? (
+          <button className="btn primary" onClick={runner.stop}>
+            <Square />
+            Stop
+          </button>
+        ) : (
+          <button
+            className="btn primary send"
+            onClick={() => void send()}
+            disabled={!ready}
+            aria-label={sendLabel}
+            title={!device ? "Connect a device first" : hint?.warning || sendLabel}
+          >
+            <Send />
+            {sendLabel}
+            {!reading && (
+              <kbd>
+                {/Mac/.test(navigator.platform) ? "⌘" : "Ctrl"}
+                <CornerDownLeft />
+              </kbd>
+            )}
+          </button>
+        )}
+      </div>
+    </section>
   );
 }

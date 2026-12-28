@@ -1,75 +1,82 @@
 import { useShowData } from "@/state/showData";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 export default function useHidService() {
-  const [hidDevices, setHidDevices] = useState<HIDDevice[]>([]);
+  const [devices, setDevices] = useState<HIDDevice[]>([]);
+  const [device, setDevice] = useState<HIDDevice | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const active = useRef<HIDDevice | null>(null);
+  const closing = useRef<Promise<void> | null>(null);
+  const available = !!navigator.hid;
 
-  const { addData } = useShowData();
+  const refresh = useCallback(() => {
+    if (!available) return;
+    return navigator.hid
+      .getDevices()
+      .then(setDevices)
+      .catch(() => {
+        setError("Could not load devices. Check this site's permissions.");
+      });
+  }, [available]);
 
-  const isAvaliable = (): boolean => {
-    if ("hid" in navigator) {
-      return true;
-    } else {
-      return false;
+  const disconnect = useCallback(() => {
+    const previous = active.current;
+    if (!previous) return;
+    active.current = null;
+    previous.removeEventListener("inputreport", useShowData.getState().append);
+    setDevice(null);
+    if (previous.opened) {
+      closing.current = previous.close().catch(() => {
+        if (!active.current) setError("The device could not be closed.");
+      });
     }
-  };
-
-  const getDevices = useCallback(async (): Promise<HIDDevice[]> => {
-    if (!isAvaliable()) return [];
-    const devices = await navigator.hid.getDevices();
-    setHidDevices(devices);
-    return devices;
   }, []);
 
-  const requestDevice = useCallback(async (): Promise<HIDDevice | null> => {
-    const devices = await navigator.hid.requestDevice({ filters: [] });
-    await getDevices();
-    if (devices.length === 1) {
-      const [device] = devices;
-      return device;
-    } else {
-      return null;
-    }
-  }, [getDevices]);
-
-  const sendData = async (
-    device: HIDDevice,
-    reportId: number,
-    data: Uint8Array,
-  ): Promise<boolean> => {
-    if (!isAvaliable) return false;
-    try {
-      if (!device.opened) {
-        if (!(await openDevice(device))) {
-          return false;
-        }
+  useEffect(() => {
+    if (!available) return;
+    void refresh();
+    const unplug = (event: HIDConnectionEvent) => {
+      if (event.device === active.current) {
+        disconnect();
+        setError("Device disconnected. Reconnect it to continue.");
       }
+      void refresh();
+    };
+    navigator.hid.addEventListener("connect", refresh);
+    navigator.hid.addEventListener("disconnect", unplug);
+    return () => {
+      navigator.hid.removeEventListener("connect", refresh);
+      navigator.hid.removeEventListener("disconnect", unplug);
+      disconnect();
+    };
+  }, [available, disconnect, refresh]);
 
-      await device.sendReport(reportId, new Uint8Array(data));
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
-  const openDevice = async (device: HIDDevice): Promise<boolean> => {
-    if (device.opened) return false;
+  async function connect(chosen?: HIDDevice) {
+    if (busy || !available) return;
+    setBusy(true);
+    setError("");
     try {
-      await device.open();
-      device.addEventListener("inputreport", (e) => {
-        addData(e.data);
-      });
-      return true;
-    } catch {
-      return false;
+      const next = chosen ?? (await navigator.hid.requestDevice({ filters: [] }))[0];
+      if (!chosen) void refresh();
+      if (!next || next === active.current) return;
+      // opened can remain true while a previous close() is still in progress.
+      await closing.current;
+      if (!next.opened) await next.open();
+      disconnect();
+      const log = useShowData.getState();
+      log.begin(next);
+      next.addEventListener("inputreport", log.append);
+      active.current = next;
+      setDevice(next);
+    } catch (reason) {
+      if (!(reason instanceof DOMException && reason.name === "NotFoundError")) {
+        setError("Could not connect. Check permissions and close other apps using the device.");
+      }
+    } finally {
+      setBusy(false);
     }
-  };
+  }
 
-  return {
-    hidDevices,
-    requestDevice,
-    isAvaliable,
-    sendData,
-    getDevices,
-  };
+  return { devices, device, busy, error, available, connect, disconnect };
 }
